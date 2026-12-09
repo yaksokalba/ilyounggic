@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>일용직 이체내역 정리</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<style>
+  body{font-family:-apple-system,"Malgun Gothic",sans-serif;max-width:760px;margin:24px auto;padding:0 16px;color:#222}
+  h1{font-size:22px}
+  .box{border:2px dashed #999;border-radius:10px;padding:28px;text-align:center;background:#fafafa;cursor:pointer}
+  .box.drag{background:#eef6ff;border-color:#3b82f6}
+  .card{border:1px solid #ddd;border-radius:10px;padding:16px;margin-top:16px}
+  label{display:block;font-size:13px;color:#555;margin-top:10px}
+  select{width:100%;padding:8px;font-size:15px}
+  button{margin-top:16px;padding:12px 18px;font-size:16px;border:0;border-radius:8px;background:#2563eb;color:#fff;cursor:pointer}
+  table{border-collapse:collapse;width:100%;font-size:14px;margin-top:10px}
+  td,th{border:1px solid #ddd;padding:5px 8px;text-align:left}
+  td.num,th.num{text-align:right}
+  tr.sum td{background:#f3f4f6;font-weight:bold}
+  .note{font-size:13px;color:#666}
+  .err{color:#c00}
+  .hide{display:none}
+</style>
+</head>
+<body>
+<h1>일용직 이체내역 정리</h1>
+<p class="note">은행 입출금 엑셀을 올리면 이름별 · 날짜별로 정리해 새 엑셀로 내려받습니다.<br>
+파일은 이 브라우저 안에서만 처리되고 어디에도 전송되지 않습니다.</p>
+
+<div class="box" id="drop">엑셀 파일을 여기에 끌어놓거나 눌러서 선택<br><span class="note">(.xlsx .xls .csv)</span></div>
+<input type="file" id="file" accept=".xlsx,.xls,.csv" class="hide">
+<div id="msg" class="note"></div>
+
+<div id="setup" class="card hide">
+  <b>열 확인</b> <span class="note">(자동으로 찾은 값입니다. 틀리면 바꿔주세요)</span>
+  <label>이름 열 (이체할 때 저장한 이름)</label><select id="cName"></select>
+  <label>날짜 열</label><select id="cDate"></select>
+  <label>출금액 열</label><select id="cOut"></select>
+  <button id="go">정리하기</button>
+</div>
+
+<div id="result" class="card hide">
+  <div id="summary"></div>
+  <button id="down">엑셀 내려받기</button>
+  <div id="preview"></div>
+</div>
+
+<script>
+/* ===== CORE (테스트용 마커) ===== */
+// CORE_START
+const KW_DATE=['거래일시','거래일자','거래일','일시','일자','날짜'];
+const KW_OUT=['출금액','출금','찾으신금액','지급금액','지급','찾으신'];
+const KW_NAME=['받는분','받는 분','예금주','거래내용','내용','적요','기재내용','상대','보낸분','받으신분'];
+
+function norm(s){return String(s==null?'':s).replace(/\s+/g,'');}
+function findHeader(rows){
+  for(let i=0;i<Math.min(rows.length,40);i++){
+    const r=rows[i].map(norm);
+    const hasOut=r.some(c=>KW_OUT.some(k=>c.includes(norm(k))));
+    const hasDate=r.some(c=>KW_DATE.some(k=>c.includes(norm(k))));
+    if(hasOut&&hasDate) return i;
+  }
+  return -1;
+}
+function guessCol(headers,kws){
+  for(const k of kws){
+    const i=headers.findIndex(h=>norm(h).includes(norm(k)));
+    if(i>=0) return i;
+  }
+  return -1;
+}
+function parseMoney(v){
+  if(typeof v==='number') return v;
+  const s=String(v==null?'':v).replace(/[,\s원]/g,'');
+  if(!s||isNaN(Number(s))) return 0;
+  return Number(s);
+}
+function parseDate(v){
+  const s=String(v==null?'':v).trim();
+  const m=s.match(/(\d{4})[.\-\/]?\s*(\d{1,2})[.\-\/]?\s*(\d{1,2})/);
+  if(!m) return null;
+  const d=m[1]+'-'+m[2].padStart(2,'0')+'-'+m[3].padStart(2,'0');
+  const t=s.match(/(\d{1,2}):(\d{2})/);
+  return {date:d,time:t?t[1].padStart(2,'0')+':'+t[2]:''};
+}
+// rows: 헤더 아래 데이터 행들, 반환: [{name,items:[{date,time,amount}],total}]
+function group(rows,cName,cDate,cOut){
+  const map=new Map();
+  let skipped=0;
+  for(const r of rows){
+    const amt=parseMoney(r[cOut]);
+    if(!(amt>0)) continue;               // 출금만
+    const name=String(r[cName]==null?'':r[cName]).replace(/\s+/g,' ').trim();
+    const d=parseDate(r[cDate]);
+    if(!name||!d){skipped++;continue;}
+    if(!map.has(name)) map.set(name,[]);
+    map.get(name).push({date:d.date,time:d.time,amount:amt});
+  }
+  const out=[];
+  for(const [name,items] of map){
+    items.sort((a,b)=>(a.date+a.time).localeCompare(b.date+b.time));
+    out.push({name,items,total:items.reduce((s,x)=>s+x.amount,0)});
+  }
+  out.sort((a,b)=>a.name.localeCompare(b.name,'ko'));
+  return {people:out,skipped};
+}
+function buildSheetRows(people){
+  const aoa=[['이름','날짜','금액','횟수/합계']];
+  let grand=0,cnt=0;
+  for(const p of people){
+    p.items.forEach((it,i)=>{
+      aoa.push([i===0?p.name:'',it.date,it.amount,'']);
+    });
+    if(p.items.length>1) aoa.push(['','합계('+p.items.length+'회)',p.total,p.items.length+'회']);
+    else aoa[aoa.length-1][3]='1회';
+    grand+=p.total;cnt+=p.items.length;
+  }
+  aoa.push([]);
+  aoa.push(['전체 합계','총 '+people.length+'명 / '+cnt+'건',grand,'']);
+  return aoa;
+}
+// CORE_END
+
+let rawRows=[],headerIdx=-1,groupedCache=null,fileName='';
+const $=id=>document.getElementById(id);
+
+function loadFile(f){
+  fileName=f.name.replace(/\.[^.]+$/,'');
+  const rd=new FileReader();
+  rd.onload=e=>{
+    try{
+      const wb=XLSX.read(e.target.result,{type:'array',raw:false});
+      const ws=wb.Sheets[wb.SheetNames[0]];
+      rawRows=XLSX.utils.sheet_to_json(ws,{header:1,raw:false,defval:''});
+      headerIdx=findHeader(rawRows);
+      if(headerIdx<0){
+        $('msg').innerHTML='<span class="err">날짜·출금 열 제목을 못 찾았어요. 헤더 행을 직접 고르세요.</span>';
+        headerIdx=0;
+      }else $('msg').textContent=f.name+' 불러옴 ('+rawRows.length+'행)';
+      fillSelects();
+      $('setup').classList.remove('hide');
+      $('result').classList.add('hide');
+    }catch(err){$('msg').innerHTML='<span class="err">파일을 읽지 못했어요: '+err.message+'</span>';}
+  };
+  rd.readAsArrayBuffer(f);
+}
+function fillSelects(){
+  const h=rawRows[headerIdx]||[];
+  const opts=h.map((x,i)=>'<option value="'+i+'">'+(i+1)+'열 · '+(String(x).trim()||'(빈 제목)')+'</option>').join('');
+  ['cName','cDate','cOut'].forEach(id=>$(id).innerHTML=opts);
+  const n=guessCol(h,KW_NAME),d=guessCol(h,KW_DATE),o=guessCol(h,KW_OUT);
+  if(n>=0)$('cName').value=n; if(d>=0)$('cDate').value=d; if(o>=0)$('cOut').value=o;
+}
+$('go').onclick=()=>{
+  const rows=rawRows.slice(headerIdx+1);
+  const g=group(rows,+$('cName').value,+$('cDate').value,+$('cOut').value);
+  groupedCache=g;
+  const multi=g.people.filter(p=>p.items.length>1).length;
+  const cnt=g.people.reduce((s,p)=>s+p.items.length,0);
+  $('summary').innerHTML='총 <b>'+g.people.length+'명</b> / <b>'+cnt+'건</b> (2회 이상 <b>'+multi+'명</b>)'
+    +(g.skipped?'<br><span class="err">이름·날짜가 없어 제외된 출금 '+g.skipped+'건</span>':'');
+  const aoa=buildSheetRows(g.people);
+  let html='<table><tr><th>이름</th><th>날짜</th><th class="num">금액</th><th>횟수/합계</th></tr>';
+  aoa.slice(1).forEach(r=>{
+    if(!r.length) return;
+    const sum=String(r[1]).startsWith('합계')||r[0]==='전체 합계';
+    html+='<tr'+(sum?' class="sum"':'')+'><td>'+r[0]+'</td><td>'+r[1]+'</td><td class="num">'+(r[2]!==''?Number(r[2]).toLocaleString():'')+'</td><td>'+r[3]+'</td></tr>';
+  });
+  $('preview').innerHTML=html+'</table>';
+  $('result').classList.remove('hide');
+};
+$('down').onclick=()=>{
+  const aoa=buildSheetRows(groupedCache.people);
+  const ws=XLSX.utils.aoa_to_sheet(aoa);
+  ws['!cols']=[{wch:14},{wch:16},{wch:14},{wch:12}];
+  const fmt='#,##0';
+  Object.keys(ws).forEach(k=>{ if(k[0]!=='!'&&k[0]==='C'&&ws[k].t==='n') ws[k].z=fmt; });
+  const wb=XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb,ws,'이름별 정리');
+  XLSX.writeFile(wb,(fileName||'이체내역')+'_이름별정리.xlsx');
+};
+const drop=$('drop'),fi=$('file');
+drop.onclick=()=>fi.click();
+fi.onchange=()=>fi.files[0]&&loadFile(fi.files[0]);
+['dragover','dragenter'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add('drag');}));
+['dragleave','drop'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove('drag');}));
+drop.addEventListener('drop',e=>{if(e.dataTransfer.files[0])loadFile(e.dataTransfer.files[0]);});
+</script>
+</body>
+</html>
